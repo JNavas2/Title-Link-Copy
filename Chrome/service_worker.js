@@ -1,13 +1,12 @@
 /**
- * Title-Link Copy - Background Service Worker (MV3 Chrome Version)
- * Upgraded for v1.2.7: Uses activeTab + clipboardWrite & updated boolean logic
- * Includes stability patches for restricted pages and menu race conditions
+ * Title-Link Copy - Background Service Worker (MV3 Version)
+ * Uses activeTab + clipboardWrite & unified popup handoff
  * © John Navas 2026, All Rights Reserved
  */
 
 importScripts('utils.js');
 
-async function handleAction(tab, command, info = null) {
+async function handleAction(tab, command, info = null, fromPopup = false) {
   const options = await getOptions();
   let items = { title: tab.title, url: tab.url, selectedText: null };
 
@@ -16,24 +15,18 @@ async function handleAction(tab, command, info = null) {
     let domLinkText = null;
 
     try {
-      // Use activeTab to instantly grab the exact element under the cursor
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         func: () => {
-          // Find the deepest element currently being hovered/right-clicked
           const hoverChain = document.querySelectorAll(':hover');
           const target = hoverChain.length > 0 ? hoverChain[hoverChain.length - 1] : document.activeElement;
-
           if (!target) return null;
 
-          // Traverse up the HTML tree to find the <a> tag (handles WSJ's nested <div>s)
           const anchor = target.closest('a');
           if (!anchor) return null;
 
-          // Extract the visible text
           if (anchor.innerText && anchor.innerText.trim()) return anchor.innerText.trim();
 
-          // Fallback if the user right-clicked an image link
           const img = anchor.querySelector('img');
           if (img && img.alt) return img.alt.trim();
 
@@ -48,21 +41,18 @@ async function handleAction(tab, command, info = null) {
       console.warn("Could not read DOM for link text (likely a protected page).", e);
     }
 
-    // Prioritize the physical DOM text, fallback to selection, fallback to Error String
-    const rawLinkTitle = domLinkText || info.selectionText || "[cannot access title, retry might work]";
-    items.title = rawLinkTitle;
+    items.title = domLinkText || info.selectionText || "[cannot access title, retry might work]";
   }
 
-  // Safely fetch highlighted text and strictly trim phantom spaces
   if (options.includeSelectedText) {
     try {
       const selection = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         func: () => window.getSelection().toString()
       });
-      if (selection[0] && typeof selection[0].result === 'string') {
+      if (selection && selection[0] && typeof selection[0].result === 'string') {
         const trimmed = selection[0].result.trim();
-        if (trimmed && trimmed !== items.title) {
+        if (trimmed && (!(info && info.linkUrl) || trimmed !== items.title)) {
           items.selectedText = trimmed;
         }
       }
@@ -73,15 +63,13 @@ async function handleAction(tab, command, info = null) {
 
   if (command === 'title-only') {
     items.url = null;
-    const output = formatCopyText(items, options);
-    await executeCopy(tab.id, output);
+    await executeCopy(tab.id, formatCopyText(items, options), fromPopup);
     return;
   }
 
   if (command === 'url-only') {
     items.title = null;
-    const output = formatCopyText(items, options);
-    await executeCopy(tab.id, output);
+    await executeCopy(tab.id, formatCopyText(items, options), fromPopup);
     return;
   }
 
@@ -112,27 +100,49 @@ async function handleAction(tab, command, info = null) {
     try {
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: (h, p) => {
-          function fallback(str) {
+        func: async (h, p, waitFocus) => {
+          if (waitFocus && !document.hasFocus()) {
+            const end = Date.now() + 200;
+            while (!document.hasFocus() && Date.now() < end) {
+              await new Promise(r => setTimeout(r, 10));
+            }
+          }
+
+          function fallback() {
+            const root = document.body || document.documentElement;
+            if (!root) return;
+            const onCopy = (e) => {
+              e.clipboardData.setData('text/html', h);
+              e.clipboardData.setData('text/plain', p);
+              e.preventDefault();
+            };
+            document.addEventListener('copy', onCopy, true);
             const textArea = document.createElement('textarea');
-            textArea.value = str;
-            document.body.appendChild(textArea);
+            textArea.value = p;
+            textArea.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+            root.appendChild(textArea);
+            textArea.focus({ preventScroll: true });
             textArea.select();
             document.execCommand('copy');
-            document.body.removeChild(textArea);
+            textArea.remove();
+            document.removeEventListener('copy', onCopy, true);
           }
 
           if (typeof ClipboardItem !== "undefined" && navigator.clipboard && navigator.clipboard.write) {
-            const item = new ClipboardItem({
-              "text/html": new Blob([h], { type: "text/html" }),
-              "text/plain": new Blob([p], { type: "text/plain" })
-            });
-            navigator.clipboard.write([item]).catch(() => fallback(p));
+            try {
+              const item = new ClipboardItem({
+                "text/html": new Blob([h], { type: "text/html" }),
+                "text/plain": new Blob([p], { type: "text/plain" })
+              });
+              await navigator.clipboard.write([item]);
+            } catch {
+              fallback();
+            }
           } else {
-            fallback(p);
+            fallback();
           }
         },
-        args: [htmlContent, plainText]
+        args: [htmlContent, plainText, fromPopup]
       });
     } catch (e) {
       console.warn("Clipboard injection denied on this page (likely a restricted URL).");
@@ -140,30 +150,45 @@ async function handleAction(tab, command, info = null) {
     return;
   }
 
-  const output = formatCopyText(items, options);
-  await executeCopy(tab.id, output);
+  await executeCopy(tab.id, formatCopyText(items, options), fromPopup);
 }
 
-async function executeCopy(tabId, text) {
+async function executeCopy(tabId, text, waitFocus = false) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId: tabId },
-      func: (t) => {
+      func: async (t, shouldWait) => {
+        if (shouldWait && !document.hasFocus()) {
+          const end = Date.now() + 200;
+          while (!document.hasFocus() && Date.now() < end) {
+            await new Promise(r => setTimeout(r, 10));
+          }
+        }
+
+        function fallback(str) {
+          const root = document.body || document.documentElement;
+          if (!root) return;
+          const textArea = document.createElement('textarea');
+          textArea.value = str;
+          textArea.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+          root.appendChild(textArea);
+          textArea.focus({ preventScroll: true });
+          textArea.select();
+          document.execCommand('copy');
+          textArea.remove();
+        }
+
         if (navigator.clipboard && window.isSecureContext) {
-          navigator.clipboard.writeText(t).catch(() => fallback(t));
+          try {
+            await navigator.clipboard.writeText(t);
+          } catch {
+            fallback(t);
+          }
         } else {
           fallback(t);
         }
-        function fallback(str) {
-          const textArea = document.createElement('textarea');
-          textArea.value = str;
-          document.body.appendChild(textArea);
-          textArea.select();
-          document.execCommand('copy');
-          document.body.removeChild(textArea);
-        }
       },
-      args: [text]
+      args: [text, waitFocus]
     });
   } catch (err) {
     console.warn("Clipboard injection denied on this page (likely a restricted URL).");
@@ -230,12 +255,15 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'trigger-action' && message.command) {
-    chrome.tabs.query({ active: true, currentWindow: true }).then(tabs => {
-      const tab = tabs[0];
-      if (tab) {
-        handleAction(tab, message.command);
-      }
+    const tabPromise = message.tabId
+      ? chrome.tabs.get(message.tabId).catch(() => null)
+      : chrome.tabs.query({ active: true, currentWindow: true }).then(t => t[0]);
+
+    sendResponse({ queued: true });
+    tabPromise.then(tab => {
+      if (tab) handleAction(tab, message.command, null, true);
     });
+    return false;
   }
 });
 
@@ -248,6 +276,7 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  initializeContextMenus();
   configurePlatformPopup();
 });
 

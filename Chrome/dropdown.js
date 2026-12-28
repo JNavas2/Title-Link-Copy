@@ -1,89 +1,87 @@
 /*
     dropdown.js - Title-Link Copy Dropdown Logic
-    Updated for Chrome MV3: Direct Popup Copy to preserve focus & selection
+    Delegates scriptable tabs to service_worker.js; falls back to popup copy on restricted pages.
     © 2026 John Navas, All Rights Reserved
 */
 
-const ext = typeof chrome !== 'undefined' ? chrome : browser;
+const ext = typeof chrome !== 'undefined' ? chrome : globalThis.browser;
 
 document.addEventListener('DOMContentLoaded', () => {
-    async function performAction(type) {
-        let tab;
+    let busy = false;
+
+    async function canInject(tab) {
+        if (!tab || !tab.id || !/^(https?|file):\/\//i.test(tab.url || '')) return false;
         try {
-            const tabs = await ext.tabs.query({ active: true, currentWindow: true });
-            tab = tabs[0];
-        } catch (e) {
-            console.error('tabs.query failed', e);
+            const res = await ext.scripting.executeScript({
+                target: { tabId: tab.id },
+                func: () => Boolean(document.body || document.documentElement)
+            });
+            return Boolean(res && res[0] && res[0].result);
+        } catch {
+            return false;
         }
+    }
 
-        if (!tab) {
-            window.close();
-            return;
-        }
+    async function performAction(type) {
+        if (busy) return;
+        busy = true;
 
-        const options = await getOptions();
-        let selectedText = '';
+        let shouldCloseNormally = true;
+        try {
+            const tabs = await ext.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+            const tab = tabs[0];
+            if (!tab) {
+                window.close();
+                return;
+            }
 
-        // Safely fetch highlighted text and strictly trim phantom spaces
-        if (options.includeSelectedText) {
-            try {
-                const results = await ext.scripting.executeScript({
-                    target: { tabId: tab.id },
-                    func: () => window.getSelection().toString()
-                });
-                if (results && results[0] && typeof results[0].result === 'string') {
-                    selectedText = results[0].result.trim();
+            if (await canInject(tab)) {
+                const ack = await ext.runtime.sendMessage({
+                    type: 'trigger-action',
+                    command: type,
+                    tabId: tab.id
+                }).catch(() => null);
+
+                if (ack && ack.queued) {
+                    window.close();
+                    return;
                 }
-            } catch (e) {
-                console.warn('executeScript for selection failed (likely restricted page)', e);
+            }
+
+            // Fallback for restricted pages (chrome://, edge://, Web Store, PDFs) or failed handoff
+            const options = await getOptions();
+            let items = { title: tab.title, url: tab.url, selectedText: '' };
+
+            switch (type) {
+                case 'title-url':
+                    await copyToClipboard(formatCopyText(items, options));
+                    break;
+                case 'title-only':
+                    items.url = null;
+                    await copyToClipboard(formatCopyText(items, options));
+                    break;
+                case 'url-only':
+                    items.title = null;
+                    await copyToClipboard(formatCopyText(items, options));
+                    break;
+                case 'hyperlink': {
+                    let title = items.title || tab.title;
+                    if (options.useApTitleCase) title = apStyleTitleCase(title);
+                    const html = `<a href="${escapeHtml(items.url)}">${escapeHtml(title)}</a>`;
+                    let plain = `${title}\n${items.url}`;
+                    if (options.appendBlankLine) plain += '\n ';
+                    await copyAsHyperlink(html, plain);
+                    break;
+                }
+            }
+
+            shouldCloseNormally = false;
+            setTimeout(() => window.close(), 50);
+        } finally {
+            if (shouldCloseNormally) {
+                busy = false;
             }
         }
-
-        let items = { title: tab.title, url: tab.url, selectedText: selectedText };
-
-        switch (type) {
-            case 'title-url':
-                await copyToClipboard(formatCopyText(items, options));
-                break;
-            case 'title-only':
-                items.url = null;
-                await copyToClipboard(formatCopyText(items, options));
-                break;
-            case 'url-only':
-                items.title = null;
-                await copyToClipboard(formatCopyText(items, options));
-                break;
-            case 'hyperlink': {
-                let title = items.title || tab.title;
-                if (options.useApTitleCase) {
-                    title = apStyleTitleCase(title);
-                }
-                const escapedUrl = escapeHtml(items.url);
-                const escapedTitle = escapeHtml(title);
-                let html = `<a href="${escapedUrl}">${escapedTitle}</a>`;
-                let plain = `${title}\n${items.url}`;
-
-                if (selectedText && options.includeSelectedText) {
-                    const selHtml = escapeHtml(selectedText).replace(/\r?\n|\r/g, '<br>');
-                    if (options.placeAboveHyperlink) {
-                        html = `${selHtml}<br>${html}`;
-                        plain = `${selectedText}\n${plain}`;
-                    } else {
-                        html = `${html}<br>${selHtml}`;
-                        plain = `${plain}\n${selectedText}`;
-                    }
-                }
-
-                if (options.appendBlankLine) {
-                    plain += '\n ';
-                }
-
-                await copyAsHyperlink(html, plain);
-                break;
-            }
-        }
-
-        setTimeout(() => window.close(), 50);
     }
 
     document.getElementById('mTitleLink').addEventListener('click', () => performAction('title-url'));
@@ -92,9 +90,9 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('mHyperlink').addEventListener('click', () => performAction('hyperlink'));
 
     document.getElementById('mOptions').addEventListener('click', () => {
-        if (ext.runtime.openOptionsPage) {
-            ext.runtime.openOptionsPage();
-        }
+        if (busy) return;
+        busy = true;
+        if (ext.runtime.openOptionsPage) ext.runtime.openOptionsPage();
         window.close();
     });
 });
